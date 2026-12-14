@@ -13,9 +13,20 @@
  * 用法3（凭据与投递诊断）:
  *   node wb-push.js --hook-status           # 自检 settings.json 的 hooks 配置（入口层）
  *   node wb-push.js --cred-status           # 诊断凭据解析路径（密钥仅显示首尾片段）
- *   node wb-push.js --session-status        # 探测会话活跃度（getconfig），判断能否真正投递
+ *   node wb-push.js --session-status        # 探测配置可达性（getconfig）；能否投递以 --send 实发为准
  *   node wb-push.js --set-token "<token>" [userId]   # 手动写入本地凭据缓存
  *   node wb-push.js --recover-token         # 从 claw-state/历史 settings.json* 回收明文 token
+ *
+ * 用法4（独立扫码绑定，与客户端解耦）:
+ *   node wb-push.js --bind-start [--png <路径>]   # 取登录二维码，输出二维码 PNG 路径与登录链接
+ *   node wb-push.js --bind-wait [超时秒数]        # 轮询扫码结果，成功后把凭据写入本地缓存
+ *   node wb-push.js --bind [超时秒数]             # = start + wait，终端内一步完成（会打印字符画二维码）
+ *   ⚠️ 二维码有效期实测仅约 130 秒（服务端硬限制），过期后轮询返回 status=expired。
+ *      因此不要「提前取码」——须等扫码人到场后再执行 --bind-start，或直接用一步式 --bind。
+ *   说明：绑定得到的是属于本脚本自己的 ClawBot 账号，写入
+ *   ~/.workbuddy/wb-push.credentials.json 时带 independent:true 标记；该凭据不受
+ *   settings.json 加密与客户端换绑影响（换绑只作废客户端那一份）。
+ *   ⚠️ 独立绑定不会免除 iLink 的活跃会话要求：仍需用户近期给该机器人发过消息才能投递。
  *
  * 微信 ClawBot 通道：
  *   协议：POST {base}/ilink/bot/sendmessage（与 WorkBuddy 内置 WeixinClawBotClient 一致）
@@ -23,6 +34,8 @@
  *     1) 环境变量 WBPUSH_WX_TOKEN / WBPUSH_WX_USER / WBPUSH_WX_BASE
  *        （可选 WBPUSH_WX_CONTEXT_TOKEN，被动回复场景需要）
  *     2) 本地凭据缓存 ~/.workbuddy/wb-push.credentials.json（0600）
+ *        其中带 independent:true 的条目（由 --bind 写入）优先于账号一致性校验：
+ *        它是脚本自己的绑定，刻意与客户端账号解耦，客户端换绑不会使其失效。
  *     3) ~/.workbuddy/settings.json 中的明文凭据（客户端未启用加密存储时）
  *     4) claw-state 长轮询游标 ~/.workbuddy/claw-state/weixin/<accountId>_im.bot.cursor.json
  *        该文件内嵌当前绑定的 <accountId>@im.bot:<hex> 身份串（于 get_updates_buf 的
@@ -178,8 +191,10 @@ function recoverPlaintextToken(expectedAccount) {
   return null;
 }
 
-// 会话活跃度探测（--session-status）：getconfig 的 ret 是「能否主动投递」的可靠判据。
-//   ret=0            → 会话活跃，主动推送可投递
+// 会话探测（--session-status）：getconfig 只能证明「配置可达」，不能证明「可投递」。
+// 实测（2026-12-14）：ret=0 且 typing_ticket 已下发的同时，sendmessage 仍返回
+//   ret=-2 prepare failed；让接收方给 bot 发一条消息后同一条命令立刻通过。
+//   ret=0            → 配置可达（不代表可投递，能否投递以 --send 实发为准）
 //   ret=-4           → 该 bot 下无活跃会话，主动推送会被静默丢弃（sendmessage 仍返回 message_id）
 //   errcode=-14      → 凭据本身无效（先跑 --cred-status）
 // requestDeliveries 只记录文件/产物投递，不能用来判断文本会话是否活跃。
@@ -220,7 +235,7 @@ async function probeSession(creds) {
     return 1;
   }
   if (ret === 0) {
-    console.log('  判定      : 会话活跃 → 主动推送可投递');
+    console.log('  判定      : 配置可达（不代表可投递）→ 再跑一条 --send 自检，拿到 msg id 才算通');
     console.log('  typing_ticket: ' + (json.typing_ticket ? '已下发' : '未下发'));
     return 0;
   }
@@ -268,6 +283,18 @@ function loadWeixinCreds() {
   // 2) 本地凭据缓存
   const cache = readCredCache();
   if (cache && cache.botToken) {
+    // 独立绑定凭据（由 --bind 写入）刻意与客户端账号解耦，因此跳过账号一致性校验。
+    // 这正是它相对 settings/claw-state 的价值：客户端重新扫码换绑后它依然有效。
+    if (cache.independent) {
+      note('命中独立绑定凭据（--bind，账号 ' + (cache.accountId || '未知') + '，绑定于 ' + (cache.boundAt || '未知时间') + '）');
+      return {
+        botToken: cache.botToken,
+        userId: cache.userId || liveUserId,
+        baseUrl: (cache.baseUrl || liveBaseUrl).replace(/\/$/, ''),
+        contextToken: ctxToken || cache.contextToken || '',
+        source: 'bind'
+      };
+    }
     if (!liveAccount || cache.botToken.startsWith(liveAccount + ':')) {
       note('命中凭据缓存（' + (cache.source || 'unknown') + '，' + (cache.updatedAt || '无时间戳') + '）');
       return {
@@ -359,6 +386,156 @@ function printCredStatus(creds) {
   return !!creds.botToken;
 }
 
+// ---------- 独立扫码绑定（--bind） ----------
+// 直接调用 iLink 的取码/轮询接口，与 WorkBuddy 客户端走同一套流程
+// （客户端实现见 app.asar 内 packages/workbuddy-server/src/claw/plugins/weixin/weixin-auth.ts）。
+// 绑定成功后得到属于本脚本自己的 ClawBot 账号，全程不经过客户端，因此：
+//   · 不依赖 settings.json，加密与否都无关（绕开 $wbEncrypted 限制的正当路径）；
+//   · 客户端重新扫码换绑只会作废客户端那一份，本脚本的凭据仍然有效。
+// 但 iLink 的「活跃会话」要求依然存在：接收方需近期给该机器人发过消息。
+const BIND_BOT_TYPE = '3';                // ClawBot 通道固定 bot_type=3
+const BIND_STATE_FILE = path.join(WB_DIR, 'wb-push-bind.json');
+const DEFAULT_BIND_PNG = path.join(WB_DIR, 'wb-push-qrcode.png');
+const QR_POLL_TIMEOUT_MS = 35000;         // 单次长轮询超时（客户端 QR_LONG_POLL_TIMEOUT_MS 同值）
+const QR_BIND_TIMEOUT_MS = 8 * 60 * 1000; // 整体等待上限（客户端 48e4 ms 同值）
+const QR_APP_CLIENT_VERSION = '1';
+
+function loadQrModule() {
+  try {
+    return require(path.join(__dirname, 'wb-qr.js'));
+  } catch (e) {
+    throw new Error('二维码渲染模块不可用（scripts/wb-qr.js）：' + e.message);
+  }
+}
+
+// 取登录二维码：GET {base}/ilink/bot/get_bot_qrcode?bot_type=3
+// 返回 { qrcode, qrContent }，qrContent 是供扫码打开的 URL（需要本地渲染成二维码图）
+async function fetchBindQrCode(baseUrl) {
+  const base = (baseUrl || DEFAULT_BASE_URL).replace(/\/$/, '');
+  const url = base + '/ilink/bot/get_bot_qrcode?bot_type=' + encodeURIComponent(BIND_BOT_TYPE);
+  const res = await fetch(url);
+  const text = await res.text();
+  if (!res.ok) throw new Error('取码失败: HTTP ' + res.status + ' ' + truncate(text, 200));
+  let json;
+  try { json = JSON.parse(text); } catch (e) { throw new Error('取码响应非 JSON: ' + truncate(text, 200)); }
+  if (!json.qrcode || !json.qrcode_img_content) {
+    throw new Error('取码响应缺少 qrcode / qrcode_img_content 字段: ' + truncate(text, 200));
+  }
+  return { qrcode: String(json.qrcode), qrContent: String(json.qrcode_img_content), baseUrl: base };
+}
+
+// 轮询扫码状态：GET {base}/ilink/bot/get_qrcode_status?qrcode=<qrcode>
+// 服务端长轮询（约 35s），本地超时即视为 wait，继续下一轮
+async function pollBindStatus(baseUrl, qrcode) {
+  const base = (baseUrl || DEFAULT_BASE_URL).replace(/\/$/, '');
+  const url = base + '/ilink/bot/get_qrcode_status?qrcode=' + encodeURIComponent(qrcode);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), QR_POLL_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      headers: { 'iLink-App-ClientVersion': QR_APP_CLIENT_VERSION },
+      signal: controller.signal
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error('轮询失败: HTTP ' + res.status + ' ' + truncate(text, 200));
+    try { return JSON.parse(text); } catch (e) { throw new Error('轮询响应非 JSON: ' + truncate(text, 200)); }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return { status: 'wait' };
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 第一阶段：取码 + 渲染 PNG + 落状态文件（供 --bind-wait 续接）
+async function bindStart(options) {
+  const opts = options || {};
+  const qr = await fetchBindQrCode(opts.baseUrl || process.env.WBPUSH_WX_BASE || DEFAULT_BASE_URL);
+  const pngPath = opts.pngPath || DEFAULT_BIND_PNG;
+  let png = null;
+  try {
+    const qrMod = loadQrModule();
+    const encoded = qrMod.encode(qr.qrContent, { ecLevel: 'M' });
+    png = qrMod.writePngFile(encoded.modules, pngPath, { scale: 8, quiet: 4 });
+    png.qrVersion = encoded.version;
+  } catch (e) {
+    note('二维码 PNG 生成失败: ' + e.message);
+  }
+  fs.writeFileSync(BIND_STATE_FILE, JSON.stringify({
+    qrcode: qr.qrcode,
+    baseUrl: qr.baseUrl,
+    qrContent: qr.qrContent,
+    pngPath: png ? png.filePath : '',
+    startedAt: new Date().toISOString()
+  }, null, 2));
+  return { qrcode: qr.qrcode, qrContent: qr.qrContent, baseUrl: qr.baseUrl, png };
+}
+
+// 第二阶段：轮询至确认，成功后写入独立凭据
+async function bindWait(options) {
+  const opts = options || {};
+  const timeoutMs = opts.timeoutMs || QR_BIND_TIMEOUT_MS;
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(BIND_STATE_FILE, 'utf8'));
+  } catch (e) {
+    throw new Error('未找到绑定会话状态文件，请先执行 --bind-start（' + BIND_STATE_FILE + '）');
+  }
+  if (!state.qrcode) throw new Error('绑定会话缺少 qrcode，请重新执行 --bind-start');
+  const baseUrl = state.baseUrl || DEFAULT_BASE_URL;
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus = '';
+
+  while (Date.now() < deadline) {
+    const st = await pollBindStatus(baseUrl, state.qrcode);
+    const status = String(st.status || '');
+    if (status !== lastStatus) {
+      if (status === 'scaned') console.error('[wb-push] 已扫码，请在微信中确认登录…');
+      lastStatus = status;
+    }
+    if (status === 'expired') {
+      return {
+        connected: false,
+        message: '二维码已过期（服务端有效期实测约 130 秒）。'
+          + '请在扫码人就绪后重新执行 --bind-start 取码，或直接用一步式 --bind。'
+      };
+    }
+    if (status === 'confirmed') {
+      if (!st.bot_token || !st.ilink_bot_id) {
+        return { connected: false, message: '服务端已确认，但未下发凭据（bot_token / ilink_bot_id 缺失）' };
+      }
+      const creds = {
+        botToken: String(st.bot_token),
+        accountId: String(st.ilink_bot_id),
+        userId: String(st.ilink_user_id || ''),
+        baseUrl: String(st.baseurl || baseUrl)
+      };
+      writeCredCache({
+        botToken: creds.botToken,
+        userId: creds.userId,
+        accountId: creds.accountId,
+        baseUrl: creds.baseUrl,
+        independent: true,
+        source: 'bind',
+        boundAt: new Date().toISOString()
+      });
+      // 状态文件改写为已绑定（不删除文件——本机对删除类操作有审批拦截）
+      try {
+        fs.writeFileSync(BIND_STATE_FILE, JSON.stringify({
+          qrcode: state.qrcode,
+          baseUrl: creds.baseUrl,
+          confirmed: true,
+          accountId: creds.accountId,
+          boundAt: new Date().toISOString()
+        }, null, 2));
+      } catch (e) { /* 状态文件只影响后续续接，失败不阻断 */ }
+      return { connected: true, message: '独立绑定成功', creds };
+    }
+    await sleep(1000);
+  }
+  return { connected: false, message: '等待超时（' + Math.round(timeoutMs / 1000) + ' 秒内未完成扫码确认）' };
+}
+
 // ---------- 调试日志（hook 事件的 payload 与失败留痕） ----------
 // hook 由 WorkBuddy 在后台调用，其 stdout/stderr 对用户不可见——入口层故障
 // （命令路径被 bash 转义吃掉、凭据不可用等）因此完全静默、无迹可查。
@@ -414,6 +591,12 @@ function checkHooks() {
       for (const h of ((g && g.hooks) || [])) {
         const cmd = String(h.command || '');
         console.log('    command: ' + cmd);
+        // ⓪ 只管本 skill 的命令：settings.json 里同时挂着其他 skill 的 hook，
+        //    拿本 skill 的规则去校验它们会成片误报，把真故障埋掉（实测误报 2 处、退出码 1）。
+        if (cmd.indexOf('wb-push') === -1) {
+          console.log('      · 非本 skill 的 hook 命令，跳过校验');
+          continue;
+        }
         // ① 反斜杠：bash 会把 \U 之类当转义符吃掉，路径失效 → exit 127 且无输出
         if (/[A-Za-z]:\\/.test(cmd)) {
           console.log('      ✗ 路径含反斜杠 —— bash 会当转义符吃掉，导致静默失败（exit 127）。');
@@ -492,11 +675,22 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 // 把 iLink 的错误码翻译成「下一步该怎么做」。未收录的错误码返回空串，保持原始信息不干扰排查。
 // 实测口径（2026-09-24 用有效凭据逐项探测）：
 //   errcode=-14 鉴权层：凭据无效/过期；或请求头里塞了非字符串 token（如 [object Object]）
-//   ret=-2      参数层：缺必填字段（实测缺 to_user_id → "invalid arguments"；sendtyping 缺 ilink_user_id → "ilink_user_id required"）
+//   ret=-2      请求被拒：同一码覆盖两种成因，按 errmsg 分流——
+//               "prepare failed" → 会话未激活（接收方约 24 小时内没给 bot 发过消息），不是参数问题；
+//               "invalid arguments" → 参数层，缺必填字段（实测缺 to_user_id）
 //   ret=-3      报文档位：字段齐全但仍被拒，多为缺少有效的 context_token（新版客户端报文带 context_token）
 //   ret=-4      服务端业务：如 getconfig 无活跃会话 → "GetTypingTicket rpc failed"
-function wxErrorHint(ret) {
-  if (ret === -2) return ' —— 参数缺失/无效（必填字段没给全），核对 msg.to_user_id 等字段';
+function wxErrorHint(ret, errmsg) {
+  if (ret === -2) {
+    const m = String(errmsg || '');
+    if (m.indexOf('prepare failed') !== -1) {
+      return ' —— 该 bot 下没有可投递的会话：接收方约 24 小时内没给 bot 发过消息。先让对方在微信里发一条消息，再重试；不是参数问题';
+    }
+    if (m.indexOf('invalid arguments') !== -1) {
+      return ' —— 参数缺失/无效（必填字段没给全），核对 msg.to_user_id 等字段';
+    }
+    return ' —— 请求被拒（ret=-2）：先按「会话未激活」处理，让对方给 bot 发一条消息再重试';
+  }
   if (ret === -3) return ' —— 报文被拒：常见原因是缺少有效的 context_token。请先在微信里给机器人发一条消息激活会话，再重试；或改用客户端原生的「推送到微信」开关';
   if (ret === -4) return ' —— 服务端业务失败：当前账号没有活跃会话（先给机器人发一条消息）';
   if (ret === -14) return ' —— 鉴权失败：凭据无效或已过期。若发送头里出现 "[object Object]" 说明读到了加密信封（用 --cred-status 诊断）';
@@ -621,7 +815,7 @@ async function sendWeixin(text) {
     const errCode = bizRet || authCode;
     if (errCode) {
       const field = bizRet ? 'ret' : 'errcode';
-      lastErr = new Error('微信通道 ' + field + '=' + errCode + ' ' + (json.errmsg || '') + wxErrorHint(errCode));
+      lastErr = new Error('微信通道 ' + field + '=' + errCode + ' ' + (json.errmsg || '') + wxErrorHint(errCode, json.errmsg));
       if (errCode === -2 && attempt === 1) {
         // -2 = 限流或配额耗尽，等 4 秒重试一次
         await sleep(4000);
@@ -858,7 +1052,7 @@ async function sendWeixinItems(creds, itemList) {
     const errCode = bizRet || authCode;
     if (errCode) {
       const field = bizRet ? 'ret' : 'errcode';
-      lastErr = new Error('微信通道 ' + field + '=' + errCode + ' ' + (json.errmsg || '') + wxErrorHint(errCode));
+      lastErr = new Error('微信通道 ' + field + '=' + errCode + ' ' + (json.errmsg || '') + wxErrorHint(errCode, json.errmsg));
       if (errCode === -2 && attempt === 1) { await sleep(4000); continue; }
       throw lastErr;
     }
@@ -1060,9 +1254,59 @@ async function main() {
     console.log('[wb-push] 已回收明文 token：来源 ' + rec.file + '（' + rec.origin + '，mtime ' + new Date(rec.mtime).toISOString() + (acc ? ('，账号 ' + acc) : '') + '）');
     console.log('[wb-push] 回收到的 token 是静态时点快照：若客户端此后重新扫码绑定过，它可能已轮换。'
       + '日常以自动回收为准，缓存仅作兜底。');
+  } else if (mode === '--bind-start') {
+    // 第一阶段：取登录二维码 → 渲染 PNG → 落状态文件。不阻塞等待扫码。
+    const pngFlag = process.argv.indexOf('--png');
+    const pngPath = pngFlag >= 0 ? (process.argv[pngFlag + 1] || '') : '';
+    const started = await bindStart({ pngPath });
+    console.log('[wb-push] 登录二维码已生成');
+    console.log('  二维码图片: ' + (started.png ? started.png.filePath : '(生成失败，见下方告警)'));
+    if (started.png) {
+      console.log('  图片规格  : ' + started.png.size + ' 模块（版本 ' + started.png.qrVersion + '），' + started.png.bytes + ' 字节');
+    }
+    console.log('  登录链接  : ' + started.qrContent);
+    console.log('  状态文件  : ' + BIND_STATE_FILE);
+    console.log('  ⏱ 有效期  : 约 130 秒（服务端硬限制），请立即扫码，过期需重新取码');
+    console.log('  下一步    : 用微信扫描二维码并确认登录，然后执行 --bind-wait');
+    for (const n of credNotes) console.error('[wb-push] ' + n);
+  } else if (mode === '--bind-wait') {
+    // 第二阶段：轮询扫码结果，成功后写入独立凭据
+    const secs = Number(arg1) || 0;
+    const result = await bindWait({ timeoutMs: secs > 0 ? secs * 1000 : undefined });
+    if (!result.connected) {
+      console.error('[wb-push] 绑定未完成: ' + result.message);
+      process.exit(1);
+    }
+    console.log('[wb-push] 独立绑定成功');
+    console.log('  账号    : ' + result.creds.accountId);
+    console.log('  userId  : ' + result.creds.userId);
+    console.log('  凭据位置: ' + CRED_CACHE_FILE + '（independent:true）');
+    console.log('  注意    : iLink 仍要求接收方近期给该机器人发过消息，否则投递会失败；');
+    console.log('            可用 --session-status 先探测会话是否可用。');
+  } else if (mode === '--bind') {
+    // 一步完成：取码 → 展示 → 等待（适合终端手动操作）
+    const secs = Number(arg1) || 0;
+    const started = await bindStart({});
+    console.log('[wb-push] 请用微信扫描以下二维码并确认登录：');
+    console.log('  登录链接  : ' + started.qrContent);
+    if (started.png) console.log('  二维码图片: ' + started.png.filePath);
+    if (process.stdout.isTTY) {
+      // 仅交互式终端打印字符画，避免污染被重定向/管道捕获的输出
+      try {
+        const qrMod = loadQrModule();
+        console.log(qrMod.toTerminal(qrMod.encode(started.qrContent, { ecLevel: 'M' }).modules, { quiet: 2 }));
+      } catch (e) { /* 字符画失败不影响绑定流程，PNG 仍在 */ }
+    }
+    const result = await bindWait({ timeoutMs: secs > 0 ? secs * 1000 : undefined });
+    if (!result.connected) {
+      console.error('[wb-push] 绑定未完成: ' + result.message);
+      process.exit(1);
+    }
+    console.log('[wb-push] 独立绑定成功：' + result.creds.accountId + '（凭据已写入 ' + CRED_CACHE_FILE + '）');
   } else {
     console.error('用法: node wb-push.js --hook <EventName> | --send "<标题>" "<内容>" | --send-file "<文件路径>" ["说明文本"]');
     console.error('      node wb-push.js --hook-status | --cred-status | --session-status | --recover-token | --set-token "<token>" "<userId>"');
+    console.error('      node wb-push.js --bind-start [--png <路径>] | --bind-wait [超时秒数] | --bind [超时秒数]');
     process.exit(2);
   }
 }
