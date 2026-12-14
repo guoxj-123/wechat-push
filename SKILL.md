@@ -2,8 +2,8 @@
 name: wechat-push
 display_name: 微信推送
 display_name_en: WeChat Push
-description: 从 WorkBuddy 向用户微信推送「任务完成」「需要确认」通知（经 ClawBot / iLink 通道）。当用户说「任务结束推微信」「收不到微信推送」，或需要安装、配置、调试微信 ClawBot 推送 hook 与 iLink sendmessage / getuploadurl API 时使用。支持文本、图片、视频、文件四类主动推送，可扫码绑定独立机器人自持凭据。只在已绑定 ClawBot 的机器上可用；定时任务优先用客户端原生「推送到微信」开关；不用于群发或代发。
-description_zh: 把 WorkBuddy 的任务完成与确认请求通知推送到微信，支持文本、图片、视频、文件，并可扫码绑定独立机器人自持凭据
+description: 把指定内容主动推送到用户微信：标题 + 正文、图片、视频、文件，经 ClawBot / iLink 通道，发送方是 clawbot 机器人。当用户说「把结果推我微信」「发这个文件到我微信」「收不到微信推送」，或需要安装、配置、调试微信推送 hook 与 iLink sendmessage / getuploadurl API 时使用。不用于复刻服务号的「任务状态」反馈——回合结束提醒默认关闭；只在已绑定 ClawBot 的机器上可用；不用于群发或代发。
+description_zh: 把指定的文本、图片、视频、文件主动推送到微信，并在高风险操作前提醒确认，可扫码绑定独立机器人自持凭据
 description_en: Push WorkBuddy task-completion and approval notifications to WeChat, with text, image, video and file support, plus standalone QR-based bot binding
 category: 办公效率
 version: 1.4.3
@@ -62,7 +62,7 @@ author: 看见星光
 | 需求 | 推荐做法 |
 | --- | --- |
 | **定时任务把结果发到微信** | 用**客户端原生开关**：编辑自动化任务 → 打开「推送到微信」。任务最终输出由平台投递（`POST /v2/backgroundagent/wechatmpProxy/push`，凭据由客户端/服务端管理），**不需要本脚本**。该开关**只能在界面开启**：实测 `automation_update` 的 create / view 均不接受 `pushToWeChat` 字段、也不回显，程序化写入与回读都不可行，开关状态只能靠界面确认 |
-| 需要即时/主动通知（hook、任务完成提醒） | 用本脚本 `--send`（凭据自动解析，开箱可用） |
+| 需要即时/主动通知（hook 触发、把结果推给用户） | 用本脚本 `--send`（凭据自动解析，开箱可用） |
 | 需要把文件/图片主动送到微信 | 用本脚本 `--send-file` / `--send-image`（原生通道只在「请求投递」时带文件） |
 
 原生通道查不到送达结果时怎么办，见 `references/troubleshooting.md` 第四节。
@@ -117,7 +117,8 @@ hook 跳过；未配置的事件按需启用，**不作为错误**报告。
 | `wb-push.credentials.json` | 凭据缓存（`--set-token` 或备份回收时写入，权限 `0600`） | — |
 | `wb-push-bind.json` | `--bind` 的扫码会话状态（确认后改写为 `confirmed`） | — |
 | `wb-push-qrcode.png` | `--bind-start` 渲染出的登录二维码，路径可用 `--png` 覆盖 | — |
-| `wb-push.state.json` | Stop 的 5 分钟节流状态 | — |
+| `wb-push.state.json` | Stop 的 5 分钟节流状态（仅启用 `stopHook` 后产生） | — |
+| `wb-push.config.json` | 可选行为开关，用户自建；本 skill 只在读取时用它 | — |
 | `wb-push.debug.log` | hook 事件的原始 payload 与失败记录，用于回溯「入口静默失效」 | 200 KB |
 | `wb-audit-watch.log` | 守护进程运行日志 | 512 KB |
 | `wb-audit-watch.state.json` | 守护进程去重集合与文件签名缓存 | seen ≤ 800 |
@@ -128,7 +129,7 @@ hook 跳过；未配置的事件按需启用，**不作为错误**报告。
 
 ## 适用场景
 
-- 用户希望把「任务完成」或「需要确认」通知推到微信。
+- 用户希望把指定内容（结论、报告、文件）主动推到自己的微信。
 - 安装或修复 `~/.workbuddy/settings.json` 里的推送 hook。
 - 需要发长文本、图片 / 视频 / 文件，或想让脚本自持凭据。
 
@@ -201,6 +202,7 @@ hook 命令由 **Git Bash** 执行（Windows 上强制，不支持 cmd.exe / Pow
 ```
 
 `<skill>` 换成真实绝对路径（如 `C:/Users/<你>/.workbuddy/skills/wechat-push`）。
+`Stop` 段只在你开启了 `stopHook` 时有用，不需要可整段删掉，留空不影响 `PermissionRequest`。
 
 **⚠️ 反斜杠是唯一的失败点。** `C:\Users\…` 里的反斜杠会被 bash 当转义符吃掉，
 导致 exit 127 静默失败（无报错、无输出）。必须写成「正斜杠 + 双引号」。
@@ -216,19 +218,19 @@ hook 命令由 **Git Bash** 执行（Windows 上强制，不支持 cmd.exe / Pow
 >   要在外部终端自测，只能写绝对路径，或自行安装系统版 Node。
 
 配好后自测：`node <skill>/scripts/wb-push.js --send "测试" "内容"`，
-能收到说明通道正常；再结束一轮对话，验证 `Stop` 的自动推送是否到位。
+能收到说明通道正常；`PermissionRequest` 的推送需触发一次高风险操作才能验证。
 
 ### 3. 通知行为（可在脚本内配置）
 
-默认只配 `PermissionRequest`。`Stop` / `Notification` 需手动加入 `settings.json`，未配置时下列行为不生效（`--hook-status` 会把它们列为「未配置的事件」）。
+`PermissionRequest` 是唯一默认推送的事件，只在**高风险**操作时发一条确认提醒。
 
-- `Stop` → 只发一条 `✅ 任务完成`（不带回复内容 / 目录 / 会话 id）。
-  做了 5 分钟节流，最多每 5 分钟推一次，以保护 iLink 配额
-  （约 10 条/会话、7 条/5 分钟的限制由所有推送共享）。
-- `PermissionRequest` → 只对**高风险**操作推送（删除 / 破坏类命令、
-  系统修改类命令、写入系统目录）。普通读写静默跳过；
-  高风险确认**永不节流**（最高优先级）。过滤规则调整见脚本里的 `isHighRisk()`。
-- `Notification` → 捕获权限提示类通知，同样按高风险规则过滤。
+- `Stop`（回合结束）**默认不推送**：本 skill 的用途是推送指定消息，不是复刻服务号的
+  任务状态反馈。每轮结束都发「✅ 任务完成」会按 5 分钟节流持续打扰，且抢共享配额。
+  确需时在 `~/.workbuddy/wb-push.config.json` 写 `{"stopHook": true}`，节流才生效。
+- `Notification` → 捕获权限提示类通知，同样按高风险规则过滤，需手动加入 `settings.json`。
+- `PermissionRequest` → 只对**高风险**操作推送（删除 / 破坏类命令、系统修改类命令、
+  写入系统目录）；普通读写静默跳过；高风险确认**永不节流**。
+  过滤规则调整见脚本里的 `isHighRisk()`。
 
 ### 4. 批量删除防护提示（沙箱层）
 
@@ -268,7 +270,7 @@ iLink 机器人只能在用户会话活跃时主动推送：
   这个限制无法从脚本侧绕过。
 - **静默不投递**：会话不活跃时（用户约 24 小时内没给机器人发过消息），
   `sendmessage` 可能仍返回 `message_id`（不报错），但消息**并未投递**。
-  脚本会把它当成功，并记录 `lastStopPushAt`，导致后续 `Stop` 推送被节流 5 分钟。
+  脚本会把它当成功，并记录 `lastStopPushAt`，导致后续 `Stop` 推送（若已开启）被节流 5 分钟。
   处理：让用户给机器人发消息激活会话，然后往
   `~/.workbuddy/wb-push.state.json` 写入 `{}` 清掉节流状态。
 

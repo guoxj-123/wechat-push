@@ -702,6 +702,17 @@ function wxErrorHint(ret, errmsg) {
 // 完成通知每回合都推会快速打满配额、饿死「确认请求」推送。
 // 因此 Stop 做 5 分钟节流；PermissionRequest 不节流（优先级最高）。
 const STATE_FILE = path.join(os.homedir(), '.workbuddy', 'wb-push.state.json');
+const CONFIG_FILE = path.join(WB_DIR, 'wb-push.config.json');
+
+// Stop（回合结束）推送默认关闭：本 skill 用于推送指定消息，
+// 不复刻服务号的「任务状态」反馈。需要时在 wb-push.config.json 写 {"stopHook": true}。
+function stopHookEnabled() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')).stopHook === true;
+  } catch (e) {
+    return false;
+  }
+}
 const STOP_THROTTLE_MS = 5 * 60 * 1000;
 
 function loadState() {
@@ -1124,9 +1135,12 @@ async function main() {
       title = '⚠️ WorkBuddy 需要你的确认';
       desp = truncate(msg, 400);
     } else if (ev === 'Stop') {
-      // 每次对话回合结束自动推送（settings.json hooks.Stop）。
-      // 只显示「✅ 任务完成」，不带回复内容/目录/会话。
-      // 5 分钟节流：否则完成通知会打满 iLink 配额，把「确认请求」推送饿死。
+      // 默认不推送：本 skill 的用途是推送指定消息，不是复刻服务号的任务状态反馈。
+      // 需要「每轮结束提醒」时，在 ~/.workbuddy/wb-push.config.json 写 {"stopHook": true}。
+      if (!stopHookEnabled()) {
+        console.error('[wb-push] Stop 推送默认关闭，跳过（开启方式：wb-push.config.json 写 {"stopHook": true}）');
+        return;
+      }
       const msg = String(p.last_assistant_message || '').trim();
       if (!msg) { console.error('[wb-push] Stop 事件无回复内容，跳过'); return; }
       const st = loadState();

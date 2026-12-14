@@ -51,13 +51,13 @@
 
 ---
 
-一个轻量级 WorkBuddy skill：当任务完成、或遇到需要你亲自确认的操作时，
-通过你微信里的 ClawBot 机器人实时推送**聊天式通知**——不用守在电脑前，
-打开手机微信就能掌握进度。除文本外，也支持主动推送图片 / 视频 / 文件。
+一个轻量级 WorkBuddy skill：把**你指定要发的内容**（结论、报告、文件）主动推到你自己的微信，
+或在你不在电脑前时，把**需要你亲自确认的高风险操作**提醒推给你：
+通过你微信里的 ClawBot 机器人发出聊天式消息，除文本外也支持图片 / 视频 / 文件。
 
 **核心特性**
 
-- ✅ **任务完成提醒**：每次对话回合结束，自动推送「✅ 任务完成」
+- 📤 **主动推送指定内容**：`--send "标题" "正文"`，把结论、报告摘要按你的要求发到微信
 - ⚠️ **确认请求提醒**：只对高风险操作推送（删除/危险命令/写入系统目录），
   普通读写查询静默过滤，不刷屏
 - 🖼️ **图片 / 视频 / 文件**：`--send-image` / `--send-file` 可直接推送媒体
@@ -80,9 +80,9 @@ WorkBuddy 系统 hook（`Stop` / `PermissionRequest`）→ `wb-push.js` →
 iLink Bot API → 你的微信 ClawBot。
 
 ```text
-任务结束 ──→ 系统 hook ──→ wb-push.js ──→ ilinkai.weixin.qq.com ──→ 微信 clawbot
+指定内容 ──→ 系统 hook ──→ wb-push.js ──→ ilinkai.weixin.qq.com ──→ 微信 clawbot
                               │                                        │
-                              └────────── 「✅ 任务完成」 ────────────────┘
+                              └────────── 「📤 指定消息」 ────────────────┘
 ```
 
 ---
@@ -139,7 +139,7 @@ node <skill>/scripts/wb-push.js --hook-status
 
 它会列出 `settings.json` 中已配置的 hook 事件，并逐个校验命令路径是否存在、是否含
 反斜杠（写成 `C:\Users\…` 会被 bash 当转义符吃掉，脚本根本不会启动，且没有任何报错）。
-**未配置的事件只作提示，不算错误**——`Stop` / `PermissionRequest` 均可按需启用。
+**未配置的事件只作提示，不算错误**——`PermissionRequest` 默认启用；`Stop` 即使配置了也**默认不推送**（见下方「通知行为」）。
 
 **第二步：发一条测试消息。** 在对话里说：
 
@@ -243,7 +243,7 @@ node <skill>/scripts/wb-push.js --set-token "<token>" "<userId>"   # ④ 手工�
 | ④ 内容是否超长 | 统计正文字符数 | >1500 → 静默截断，改分段 |
 
 第 ⓪ 步具有前置性：hook 未执行时，凭据与会话再正常也不会有消息，而它**完全静默**——
-无输出、无日志。若 `--hook-status` 通过、且已配置 `Stop`，但
+无输出、无日志。若 `--hook-status` 通过、且已开启 `stopHook`，但
 `~/.workbuddy/wb-push.state.json` 始终不生成，查 `~/.workbuddy/wb-push.debug.log`
 是否留有 error 条目。
 
@@ -295,7 +295,8 @@ node <skill>/scripts/wb-push.js --bind                # 一步完成（终端内
 | 文件 | 用途 | 上限 |
 |------|------|------|
 | `wb-push.credentials.json` | 凭据缓存（权限 `0600`） | — |
-| `wb-push.state.json` | Stop 的 5 分钟节流状态 | — |
+| `wb-push.state.json` | Stop 的 5 分钟节流状态（仅启用 `stopHook` 后产生） | — |
+| `wb-push.config.json` | 可选行为开关，由你自建（`{"stopHook": true}`） | — |
 | `wb-push.debug.log` | hook 事件 payload 与失败记录（含 `tool_input` 原文） | 200 KB |
 | `wb-push-bind.json` | 独立绑定的会话状态（确认后改写为 `confirmed: true`，不删除） | — |
 | `wb-push-qrcode.png` | 最近一次 `--bind-start` 生成的登录二维码 | — |
@@ -355,10 +356,12 @@ hook 命令由 **Git Bash** 执行，其子进程**继承 WorkBuddy 进程的 PA
 
 ## 通知行为
 
-- `Stop`（任务完成）：每次对话回合结束推送一条 `✅ 任务完成`（无正文）。
-- `PermissionRequest`（需要确认）：只对高风险操作推送
+- `PermissionRequest`（需要确认）：**唯一默认推送的事件**，只对高风险操作推送
   （删除/危险命令、系统修改、写入系统目录），普通操作静默跳过。
   可在 `scripts/wb-push.js` 的 `isHighRisk()` 中调整过滤规则。
+- `Stop`（回合结束）：**默认不推送**。本 skill 用来发你指定的内容，不复刻服务号的
+  任务状态反馈；每轮都发「✅ 任务完成」会按 5 分钟节流持续打扰，还抢占共享配额。
+  确需时在 `~/.workbuddy/wb-push.config.json` 写 `{"stopHook": true}`。
 
 ## 排障
 
@@ -374,7 +377,7 @@ hook 命令由 **Git Bash** 执行，其子进程**继承 WorkBuddy 进程的 PA
 | `errcode=-14 session timeout` | 鉴权错误走 `errcode`、业务错误走 `ret`，是两套字段。**不要直接重新扫码**：先用 `--cred-status` 看凭据来源——请求头中的 token 非字符串（如误将 `$wbEncrypted` 信封当作 token，拼出 `Bearer [object Object]`）也会报该错，其文案与实际成因不符 |
 | 脚本显示「已发送」，微信却没收到 | 三种静默失败：① 凭据/登录态无效；② 会话不活跃或**会话根本未建立**（换绑后常见）；③ 超 1500 字被静默截断。分诊顺序见上 |
 | 发了几条后突然断 | 账号限速约 7 条/5 分钟，单会话配额约 10 条，稍等或刷新会话 |
-| 手动 `--send` 能收到，但「任务完成」收不到 | 会话不活跃时 `sendmessage` 仍返回 `message_id`（不报错）但消息**不投递**；脚本会误记 `lastStopPushAt`，导致后续 Stop 被 5 分钟节流跳过。处理：① 让用户给微信 clawbot 发任意消息激活会话；② 清空 `~/.workbuddy/wb-push.state.json`（内容写 `{}`）解除节流 |
+| 手动 `--send` 能收到，但开启 `stopHook` 后的「任务完成」收不到 | 会话不活跃时 `sendmessage` 仍返回 `message_id`（不报错）但消息**不投递**；脚本会误记 `lastStopPushAt`，导致后续 Stop 被 5 分钟节流跳过。处理：① 让用户给微信 clawbot 发任意消息激活会话；② 清空 `~/.workbuddy/wb-push.state.json`（内容写 `{}`）解除节流 |
 
 完整的接口细节、错误码对照与限额说明见 [`references/ilink-protocol.md`](references/ilink-protocol.md)。
 非技术用户的图文步骤见 [`安装指南.md`](安装指南.md)。

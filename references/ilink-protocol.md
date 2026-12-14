@@ -214,7 +214,7 @@ POST /ilink/bot/getupdates
 
 对 `wb-push.js` 的影响：脚本会把这种「假成功」当作成功并写入
 `~/.workbuddy/wb-push.state.json` 的 `lastStopPushAt`，导致后续 `Stop` 推送被
-5 分钟节流跳过，表现为「手动 `--send` 能收到，但『任务完成』收不到」。
+5 分钟节流跳过，表现为「手动 `--send` 能收到，但『任务完成』收不到」（该提醒默认关闭）。
 
 处理步骤：
 

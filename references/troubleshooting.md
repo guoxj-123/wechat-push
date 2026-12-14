@@ -20,7 +20,7 @@
 | ④ 内容是否超长 | 统计正文字符数 | >1500 → 静默截断，改用分段助手（`references/sending.md`） |
 
 第 ⓪ 步具有前置性：入口不通时 ①②③ 的结论全部失真——hook 未执行，凭据与会话再正常也不会有消息。
-若 `--hook-status` 通过、且配置了 `Stop`，但 `wb-push.state.json` 始终不生成，
+若 `--hook-status` 通过、且已开启 `stopHook`，但 `wb-push.state.json` 始终不生成，
 则查 `wb-push.debug.log` 是否留有 error 条目。
 
 第 ③ 步常被跳过。收到 `ret=-2 prepare failed` 或 `ret=-4` 时按以下顺序处置：
