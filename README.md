@@ -8,19 +8,19 @@
 
 ---
 
-> ## 📢 v1.2.0 更新（2026-09-24）
+> ## 📢 5.6+ 客户端的推送失效已修复
 >
 > **修复 WorkBuddy 5.6+ 用户推送失效的问题。** 5.6 起客户端把 `settings.json` 里的
 > `botToken` / `channelId` 改为加密信封（`{"$wbEncrypted":1,"envelope":"<base64>"}`），
-> 密钥由客户端原生层经 IPC 下发，**外部脚本无法解密**。旧版会把凭据对象拼成
-> `Bearer [object Object]`，服务端返回具有误导性的 `errcode=-14 session timeout`，
-> **消息发不出去**。本版改从客户端轮询游标取材，**自动适配，无需手工干预**。
+> 密钥由客户端原生层经 IPC 下发，**外部脚本无法解密**。若把凭据对象直接拼进请求头，
+> 会得到 `Bearer [object Object]`，服务端返回具有误导性的 `errcode=-14 session timeout`，
+> **消息发不出去**。本脚本改从客户端轮询游标取材，**自动适配，无需手工干预**。
 >
 > 同时新增 **`--hook-status` 入口自检**——排查「收不到消息」时先确认 hook 是否真的执行：
 > 路径若写成反斜杠形式会被 bash 转义吃掉，脚本根本不启动，且**完全静默**（无输出、无日志）。
 > 另修复审计守护进程的性能问题（每 2 秒读取量从 6.6 MB 降至接近 0）。
 >
-> 完整变更 → [CHANGELOG.md](CHANGELOG.md)　·　所有版本 → [Releases](https://github.com/guoxj-123/wechat-push/releases)　·　**正在用 1.2.0？** → [更新到新版本](#更新到新版本)
+> 完整变更 → [CHANGELOG.md](CHANGELOG.md)　·　所有版本 → [Releases](https://github.com/guoxj-123/wechat-push/releases)　·　**要升级？** → [更新到新版本](#更新到新版本)
 
 ---
 
@@ -65,6 +65,8 @@
   用配套的审计日志守护进程（`scripts/wb-audit-watch.js`）同样推送到微信
 - 🔑 **自动适配加密凭据**：WorkBuddy 5.6+ 把 `settings.json` 里的凭据改为加密信封，
   外部无法解密。本 skill 会自动改从客户端轮询游标取材，**无需手工处理**
+- 🔗 **可扫码绑定独立机器人**：`--bind` 让脚本自己走 iLink 扫码登录，绑成独立的
+  ClawBot 账号并自持凭据——客户端换绑、重置、卸载都不影响它（含零依赖二维码渲染）
 - 🧭 **内建分诊工具**：`--hook-status` / `--cred-status` / `--session-status` 三条命令
   按「入口 → 凭据 → 会话」分层排查，不必盲试
 - 🔒 **零密钥入仓**：脚本运行时自动读取本机 WorkBuddy 配置（或环境变量），
@@ -145,7 +147,7 @@ node <skill>/scripts/wb-push.js --hook-status
 
 微信收到即安装成功。没收到请看下方 [排障](#排障)。
 
-**仓库文件清单**（10 个文件，缺一不可）：
+**仓库文件清单**（17 个文件，缺一不可）：
 
 ```text
 wechat-push/
@@ -155,11 +157,18 @@ wechat-push/
 ├── CHANGELOG.md                  # 版本变更记录
 ├── LICENSE                       # MIT
 ├── .gitignore                    # 凭据兜底忽略规则
+├── .gitattributes                # 换行符归一（ZIP 分发用）
 ├── references/
-│   └── ilink-protocol.md         # iLink 协议参考与排障手册
+│   ├── ilink-protocol.md         # iLink 协议参考
+│   ├── troubleshooting.md        # 排障手册（五步分诊、错误码、静默失败）
+│   ├── binding.md                # 独立扫码绑定（二维码 130 秒）
+│   ├── audit-watch.md            # 批量删除防护守护进程
+│   ├── sending.md                # 长文本分段与媒体发送链路
+│   └── automation.md             # 无人值守推送
 └── scripts/
     ├── wb-push.js                # 核心推送脚本（文本 / 图片 / 视频 / 文件）
     ├── wb-push-long.py           # 长文本分段助手（>1500 字）
+    ├── wb-qr.js                  # 二维码渲染器（--bind 扫码用，零依赖）
     └── wb-audit-watch.js         # 审计日志守护进程（批量删除防护提醒）
 ```
 
@@ -206,7 +215,7 @@ hook 配置也在那里，均位于 skill 目录之外，覆盖 skill 不会触�
 | `0` | 已受理（**受理 ≠ 送达**，见下方「静默失败」） |
 | `1` | 网络 / 协议 / 业务失败 |
 | `2` | 用法错误 |
-| `3` | **凭据不可用**（settings 为加密信封，且无本地缓存 / 可回收备份） |
+| `3` | **运行前提不满足**（凭据不可用，或 `settings.json` 不存在） |
 
 ---
 
@@ -218,7 +227,7 @@ hook 配置也在那里，均位于 skill 目录之外，覆盖 skill 不会触�
 ```bash
 node <skill>/scripts/wb-push.js --hook-status      # ⓪ 入口自检：hook 配置与命令路径
 node <skill>/scripts/wb-push.js --cred-status      # ① 凭据解析路径
-node <skill>/scripts/wb-push.js --session-status   # ② 会话活跃度（能否真正投递）
+node <skill>/scripts/wb-push.js --session-status   # ② 会话配置可达（不代表可投递）
 node <skill>/scripts/wb-push.js --recover-token    # ③ 从 claw-state / 历史备份回收凭据写入缓存
 node <skill>/scripts/wb-push.js --set-token "<token>" "<userId>"   # ④ 手工写入凭据缓存
 ```
@@ -230,7 +239,7 @@ node <skill>/scripts/wb-push.js --set-token "<token>" "<userId>"   # ④ 手工�
 | ⓪ **入口是否生效** | `--hook-status` | 报「未配置任何 hook」或「路径含反斜杠」→ 修正 `settings.json` |
 | ① 凭据是否解析成功 | `--cred-status` | 来源为 `none` → 凭据问题 |
 | ② 凭据是否被服务端认可 | 看 `--send` 是否返回 `errcode=-14` | 返回 `-14` → 凭据无效/格式错 |
-| ③ **会话是否存在** | `--session-status` | `ret=0` 可投递；`ret=-4` **无活跃会话，消息必被丢弃** |
+| ③ **能否真正投递** | `--send "自检" "自检"` | 返回 `msg id` 才算通；`ret=-2 prepare failed` → 会话未激活，先让对方给 bot 发一条消息。`--session-status` 的 `ret=0` 只证明配置可达 |
 | ④ 内容是否超长 | 统计正文字符数 | >1500 → 静默截断，改分段 |
 
 第 ⓪ 步具有前置性：hook 未执行时，凭据与会话再正常也不会有消息，而它**完全静默**——
@@ -245,17 +254,41 @@ node <skill>/scripts/wb-push.js --set-token "<token>" "<userId>"   # ④ 手工�
 **凭据解析顺序**（`--cred-status` 可查看实际来源）：
 
 1. 环境变量 `WBPUSH_WX_TOKEN` / `WBPUSH_WX_USER`
-2. 本地凭据缓存 `~/.workbuddy/wb-push.credentials.json`（写入权限 `0600`）
-3. `~/.workbuddy/settings.json` 中的**明文**凭据（客户端明文存储时）
-4. **claw-state 轮询游标**（加密客户端下的主用来源）
-5. 自动回收：从历史 `settings.json*` 备份中查找最新明文凭据
+2. **独立绑定凭据**（`--bind` 写入，带 `independent: true`）
+3. 本地凭据缓存 `~/.workbuddy/wb-push.credentials.json`（写入权限 `0600`）
+4. `~/.workbuddy/settings.json` 中的**明文**凭据（客户端明文存储时）
+5. **claw-state 轮询游标**（加密客户端下的主用来源）
+6. 自动回收：从历史 `settings.json*` 备份中查找最新明文凭据
 
-第 4、5 条均做**账号一致性校验**：重新扫码绑定会更换 `accountId`，旧来源会被拒绝，
-而 claw-state 会立即给出新账号的凭据。
+第 5、6 条均做**账号一致性校验**：重新扫码绑定会更换 `accountId`，旧来源会被拒绝，
+而 claw-state 会立即给出新账号的凭据。**第 2 条刻意跳过该校验**——独立绑定的价值正是
+与客户端账号解耦，客户端换绑后它依然有效。
 
 `context_token` 仅在环境变量 `WBPUSH_WX_CONTEXT_TOKEN` 或凭据缓存中显式提供时才携带；
 从 claw-state 与备份回收的凭据不含它（`--cred-status` 的 `context` 行显示「无」）。
 实测服务端当前接受缺省；若将来变为强制，发送会返回 `ret=-3`。
+
+### 独立扫码绑定（`--bind`）
+
+想把脚本彻底从客户端解耦时使用：
+
+```bash
+node <skill>/scripts/wb-push.js --bind-start          # 取码，输出二维码 PNG 与登录链接（不阻塞）
+node <skill>/scripts/wb-push.js --bind-wait           # 扫码后执行：轮询到确认并写入独立凭据
+node <skill>/scripts/wb-push.js --bind                # 一步完成（终端内会打印字符画二维码）
+```
+
+- 二维码默认写到 `~/.workbuddy/wb-push-qrcode.png`（可用 `--png <路径>` 改），
+  会话状态存 `~/.workbuddy/wb-push-bind.json`。
+- **⚠️ 二维码只活约 130 秒**（实测；客户端源码里的 480s 是它自己的等待上限，非二维码寿命）。
+  所以**不要提前取码**：终端场景直接用一步式 `--bind`；要转达给别人时，先确认对方已就位再
+  `--bind-start`，2 分钟内扫完。过期后 `--bind-wait` 只会返回「已过期」。
+- 成功后凭据写入 `wb-push.credentials.json` 并标记 `independent: true`。
+- **⚠️ 不绕过活跃会话要求**：接收方仍需近期给机器人发过消息，否则照样静默不投递。
+  绑定完成后先让用户给新机器人发一条消息，再用 `--send` 自检——拿到 `msg id` 才算通
+  （`--session-status` 的 `ret=0` 只证明配置可达，不足以判定可投递）。
+- 二维码由同目录 `scripts/wb-qr.js` 渲染：零依赖（仅用内置 `zlib`）、离线可用，
+  支持版本 1–10 / 纠错 L·M·Q·H。**该文件缺失时 `--bind` 会明确报错，其余功能不受影响。**
 
 **运行时产物**（均在 `~/.workbuddy/` 下，位于 skill 目录之外，可随时删除，脚本会自动重建）：
 
@@ -264,6 +297,8 @@ node <skill>/scripts/wb-push.js --set-token "<token>" "<userId>"   # ④ 手工�
 | `wb-push.credentials.json` | 凭据缓存（权限 `0600`） | — |
 | `wb-push.state.json` | Stop 的 5 分钟节流状态 | — |
 | `wb-push.debug.log` | hook 事件 payload 与失败记录（含 `tool_input` 原文） | 200 KB |
+| `wb-push-bind.json` | 独立绑定的会话状态（确认后改写为 `confirmed: true`，不删除） | — |
+| `wb-push-qrcode.png` | 最近一次 `--bind-start` 生成的登录二维码 | — |
 | `wb-audit-watch.log` | 守护进程运行日志 | 512 KB |
 | `wb-audit-watch.state.json` | 去重集合与文件签名缓存 | seen ≤ 800 |
 | `wb-audit-watch.lock` | 守护进程单实例锁 | — |
@@ -282,6 +317,10 @@ node <skill>/scripts/wb-push.js --send-file  "C:/path/report.xlsx" "周报"
 
 # 推送长文本（>1500 字，自动分段）
 python <skill>/scripts/wb-push-long.py "report.md" --title "日报"
+
+# 扫码绑定独立机器人（自持凭据，与客户端解耦）
+node <skill>/scripts/wb-push.js --bind-start         # 取码 → 生成二维码 PNG
+node <skill>/scripts/wb-push.js --bind-wait          # 扫码确认后写入凭据
 ```
 
 ## 配置自动推送（hooks）
@@ -304,7 +343,7 @@ hook 命令由 **Git Bash** 执行，其子进程**继承 WorkBuddy 进程的 PA
 }
 ```
 
-> ⚠️ **反斜杠是唯一的失败点**：`C:\Users\...` 里的反斜杠会被 bash 当转义符吃掉，
+> ⚠️ **反斜杠是唯一的失败点**：`C:\Users\…` 里的反斜杠会被 bash 当转义符吃掉，
 > 导致 exit 127 静默失败。必须写成「正斜杠 + 双引号」。
 >
 > 若 `node` 找不到（罕见），退回绝对路径
@@ -342,7 +381,7 @@ hook 命令由 **Git Bash** 执行，其子进程**继承 WorkBuddy 进程的 PA
 
 ## 版本历史
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.2.0**。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.4.3**。
 
 ## License
 

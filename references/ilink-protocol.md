@@ -193,7 +193,8 @@ POST /ilink/bot/getupdates
 > **这张 API 的字段命名是混用的，不要假设所有端点都返回 `ret`。**
 > 已观察到的分布：`sendmessage` 混用（业务 `ret` / 鉴权 `errcode`）、
 > `getconfig` 用 `ret`、`getuploadurl` 用 `errcode`（本 skill 实现即按 `errcode` 判断）。
-> 客户端必须两个字段都判，否则错误会「穿透」成败类成功——见 SKILL.md §静默失败的三种形态。
+> 客户端必须两个字段都判，否则错误会「穿透」成败类成功——见
+> `references/troubleshooting.md` 第二节「静默失败的三种形态」。
 
 ## 平台限制（主动推送）
 

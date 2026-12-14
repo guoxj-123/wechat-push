@@ -19,6 +19,8 @@
 *.credentials.json
 wb-push.credentials.json
 wb-push.state.json
+wb-push-bind.json
+wb-push-qrcode.png
 wb-audit-watch.state.json
 wb-audit-watch.lock
 wb-audit-watch.log
