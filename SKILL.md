@@ -30,7 +30,7 @@ author: 看见星光
 | `~/.workbuddy/settings.json` 的 `hooks` | 推送入口配置位置 |
 | `claw.users.<uid>.channels.weixinClawBot` 的 `botToken` / `accountId` / `userId` | 客户端凭据字段 |
 | `~/.workbuddy/claw-state/weixin/<accountId>_im.bot.cursor.json` | 明文凭据来源，文件名即账号 |
-| `~/.workbuddy/wb-push.credentials.json` / `wb-push.state.json` / `wb-push.debug.log` | 运行时产物，脚本自动重建 |
+| `~/.workbuddy/wb-push.credentials.json` / `wb-push.state.json` / `wb-push.debug.log` / `wb-push.config.json` | 运行时产物，脚本自动重建；`wb-push.config.json` 由用户自建，键 `stopHook` |
 | 退出码 `0` / `1` / `2` / `3` | 已受理 / 网络或业务失败 / 用法错误 / 运行前提不满足（凭据不可用，或 `settings.json` 不存在） |
 | `ret` 与 `errcode` | iLink 两套错误字段，判读见排障手册 |
 

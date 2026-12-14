@@ -634,7 +634,9 @@ function checkHooks() {
 
   if (events.indexOf('Stop') !== -1) {
     const st = loadState();
-    if (st.lastStopPushAt) {
+    if (!stopHookEnabled()) {
+      console.log('  · Stop 已配置，但默认不推送（' + CONFIG_FILE + ' 未写 {"stopHook": true}）');
+    } else if (st.lastStopPushAt) {
       console.log('  Stop 最近一次成功推送: ' + new Date(st.lastStopPushAt).toISOString());
     } else {
       console.log('  ! Stop 已配置，但尚无成功推送记录（' + STATE_FILE + ' 无 lastStopPushAt）');

@@ -347,6 +347,8 @@ hook 命令由 **Git Bash** 执行，其子进程**继承 WorkBuddy 进程的 PA
 > ⚠️ **反斜杠是唯一的失败点**：`C:\Users\…` 里的反斜杠会被 bash 当转义符吃掉，
 > 导致 exit 127 静默失败。必须写成「正斜杠 + 双引号」。
 >
+> 上面的 `Stop` 段只在你开启 `stopHook` 后才有推送；不想要回合结束提醒，整段删掉即可。
+>
 > 若 `node` 找不到（罕见），退回绝对路径
 > `~/.workbuddy/binaries/node/versions/<版本>/node.exe`；但绝对路径会随 Node 升级失效。
 >
